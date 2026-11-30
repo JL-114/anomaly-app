@@ -6,13 +6,60 @@ import streamlit as st
 
 st.set_page_config(page_title='Transaction Monitor', layout='wide')
 
+#validation check for livestream/new transaction
+REQUIRED_STREAM_COLS = [
+    'transaction_id',
+    'amount',
+    'customer_typical_amount',
+    'transactions_last_hour',
+    'minutes_since_previous',
+    'account_age_days',
+]
+
 # ---- load the trained model (made in the Colab notebook) ----
 bundle = joblib.load('model.joblib')
 model = bundle['model']
 history_scores = bundle['history_scores']
 features = bundle['features']
 
+#max historical anomaly score for out-of range checks
+hist_max_score = float(np.max(history_scores))
 
+#Return validation errors before feature engineering or scoring
+def validate_inputs(amount, typical, last_hour, gap, age):
+    errors = []
+    fields = {
+        'amount': amount,
+        'customer_typical_amount': typical,
+        'transactions_last_hour': last_hour,
+        'minutes_since_previous': gap,
+        'account_age_days': age,
+    }
+    for name, val in fields.items():
+        if val is None or pd.isna(val):
+            errors.append(f"'{name}' is missing (NaN).")
+            continue
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            errors.append(f"'{name}' is not a valid number.")
+            continue
+        if not np.isfinite(fval):
+            errors.append(f"'{name}' is infinite.")
+
+    if errors:
+        return errors
+
+    if float(typical) <= 0:
+        errors.append("'customer_typical_amount' must be greater than 0 to avoid division by zero.")
+    if float(amount) < 0:
+        errors.append("'amount' must be at least 0 for log1p.")
+    if float(gap) < 0:
+        errors.append("'minutes_since_previous' must be at least 0 for log1p.")
+    if float(age) < 0:
+        errors.append("'account_age_days' must be at least 0 for log1p.")
+    return errors
+    
 def score(amount, typical, last_hour, gap, age):
     """Turn one transaction into the five features and return its anomaly score."""
     row = pd.DataFrame([{
@@ -24,6 +71,32 @@ def score(amount, typical, last_hour, gap, age):
     }])[features]
     return -model.score_samples(row)[0]
 
+#implement OOD warnings and next steps
+def evaluate_ood_warnings(amount, typical, last_hour, score_val):
+    ood_warnings = []
+    ratio = float(amount) / float(typical)
+
+    if ratio >= 10.0:
+        ood_warnings.append(
+            f"OOD / Scale Warning: Amount (${float(amount):,.2f}) is {ratio:.1f}x "
+            f"typical (${float(typical):,.2f}), near or above 99% of training history. "
+            "What to do next: Verify currency units (dollars vs. cents) and confirm "
+            "customer spending context before taking action."
+        )
+    if float(last_hour) >= 12:
+        ood_warnings.append(
+            f"OOD / Velocity Warning: {int(float(last_hour))} transactions in the "
+            "last hour exceeds 99% of training history. What to do next: Check for "
+            "duplicate retries, batch uploads, or automated activity."
+        )
+    if float(score_val) > hist_max_score:
+        ood_warnings.append(
+            f"OOD / Score Range Warning: Score ({score_val:.3f}) is above the "
+            f"highest score in training history ({hist_max_score:.3f}). What to do "
+            "next: Treat as outside historical norms and review transaction details manually."
+        )
+
+    return ood_warnings
 
 # ---- sidebar: the review budget ----
 st.title('Transaction Monitor')
@@ -50,12 +123,16 @@ with tab1:
 
     if st.button('Score this transaction'):
         s = score(amount, typical, last_hour, gap, age)
+        ood_warnings = evaluate_ood_warnings(amount, typical, last_hour, s)
         if s > cutoff:
             st.error(f'REVIEW  (score {s:.3f}, cutoff {cutoff:.3f})')
         else:
             st.success(f'OK  (score {s:.3f}, cutoff {cutoff:.3f})')
         share = (history_scores < s).mean() * 100
         st.write(f'This is more unusual than {share:.0f}% of past transactions.')
+
+        for w in ood_warnings:
+            st.warning(w)
 
 # ---- tab 2: transactions arriving one by one ----
 with tab2:
@@ -65,33 +142,97 @@ with tab2:
     pause = {'Slow': 0.5, 'Medium': 0.15, 'Fast': 0.02}[speed]
 
     if st.button('Start the stream'):
-        stream = pd.read_csv('new_transactions.csv')
+        try:
+            stream = pd.read_csv('new_transactions.csv')
+        except FileNotFoundError:
+            st.error("Stream stopped: 'new_transactions.csv' was not found.")
+            st.info("What to do next: Place 'new_transactions.csv' in the app/repository folder and start the stream again.")
+            st.stop()
+
+        missing_cols = [c for c in REQUIRED_STREAM_COLS if c not in stream.columns]
+        if missing_cols:
+            st.error(f"Stream stopped: missing required column(s): {', '.join(missing_cols)}.")
+            st.info(f"What to do next: Include all required columns ({', '.join(REQUIRED_STREAM_COLS)}) in 'new_transactions.csv' and retry.")
+            st.stop()
+
         box = st.empty()
         counts = st.empty()
+        notes_area = st.container()
         st.subheader('Sent to review')
         table = st.empty()
+        st.subheader('Quarantined (invalid) rows')
+        quarantined_table = st.empty()
+
         flagged = []
+        quarantined = []
+        scored_valid = 0
 
         for i, r in stream.iterrows():
-            s = score(r['amount'], r['customer_typical_amount'],
-                      r['transactions_last_hour'], r['minutes_since_previous'],
-                      r['account_age_days'])
-            if s > cutoff:
-                flagged.append({'id': r['transaction_id'], 'amount': r['amount'],
-                                'typical': r['customer_typical_amount'],
-                                'last_hour': r['transactions_last_hour'],
-                                'score': round(s, 3)})
-                box.error(f"{r['transaction_id']}: ${r['amount']:.2f}  ->  REVIEW (score {s:.3f})")
+            tx_id = r.get('transaction_id', f'row-{i}')
+            errs = validate_inputs(
+                r['amount'], r['customer_typical_amount'],
+                r['transactions_last_hour'], r['minutes_since_previous'],
+                r['account_age_days']
+            )
+            if errs:
+                quarantined.append({
+                    'row': i,
+                    'id': tx_id,
+                    'issue': '; '.join(errs),
+                    'next_step': 'Fix invalid/zero/missing field in CSV and re-run.'
+                })
+                box.warning(f"{tx_id}: quarantined ({'; '.join(errs)})")
+                quarantined_table.dataframe(pd.DataFrame(quarantined), hide_index=True)
             else:
-                box.info(f"{r['transaction_id']}: ${r['amount']:.2f}  ->  ok (score {s:.3f})")
-            counts.write(f'Received **{i + 1}** of {len(stream)}.  Sent to review: **{len(flagged)}**')
-            if flagged:
-                table.dataframe(pd.DataFrame(flagged), hide_index=True)
+                scored_valid += 1
+                amt_val = float(r['amount'])
+                typ_val = float(r['customer_typical_amount'])
+                lh_val = float(r['transactions_last_hour'])
+                gap_val = float(r['minutes_since_previous'])
+                age_val = float(r['account_age_days'])
+
+                s = score(amt_val, typ_val, lh_val, gap_val, age_val)
+                ood_warnings = evaluate_ood_warnings(amt_val, typ_val, lh_val, s)
+                msg = f"{tx_id}: ${amt_val:.2f}  score {s:.3f}"
+                if s > cutoff:
+                    flagged.append({
+                        'id': tx_id,
+                        'amount': amt_val,
+                        'typical': typ_val,
+                        'last_hour': int(lh_val),
+                        'score': round(s, 3),
+                        'ood_flag': 'Yes' if ood_warnings else 'No',
+                    })
+                    box.error(msg + '  ->  REVIEW')
+                else:
+                    box.info(msg + '  ->  ok')
+
+                if ood_warnings:
+                    with notes_area:
+                        for w in ood_warnings:
+                            st.warning(f"{tx_id}: {w}")
+
+                if flagged:
+                    table.dataframe(pd.DataFrame(flagged), hide_index=True)
+
+            counts.write(
+                f"Processed **{i + 1}** of {len(stream)} "
+                f"(valid scored: **{scored_valid}**, sent to review: **{len(flagged)}**, quarantined: **{len(quarantined)}**)"
+            )
             time.sleep(pause)
 
-        # at the end, look at the answer key
-        answer = stream.set_index('transaction_id')['needs_review']
-        hits = sum(answer[f['id']] for f in flagged)
-        st.success(f'Done. {len(flagged)} transactions were sent to review, '
-                   f'and {hits} of them really needed review. '
-                   f'In total, {answer.sum()} transactions needed review.')
+        st.success(f'Done. {len(flagged)} of {scored_valid} valid transactions were sent to review.')
+
+        if 'needs_review' in stream.columns:
+            valid_mask = stream.apply(
+                lambda r: len(validate_inputs(
+                    r['amount'], r['customer_typical_amount'],
+                    r['transactions_last_hour'], r['minutes_since_previous'],
+                    r['account_age_days']
+                )) == 0,
+                axis=1
+            )
+            answer = stream.loc[valid_mask].set_index('transaction_id')['needs_review']
+            hits = sum(int(answer.get(f['id'], 0)) for f in flagged)
+            st.write(f'{hits} of the {len(flagged)} flagged transactions really needed '
+                     f'review. In total, {int(answer.sum())} valid transactions needed review.')
